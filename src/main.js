@@ -241,7 +241,7 @@ function createWindow() {
   if (process.env.NODE_ENV !== 'production') {
     mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL || 'http://localhost:5173');
   } else {
-    mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+    mainWindow.loadFile(path.join(__dirname, 'renderer/dist/index.html'));
   }
 
   mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
