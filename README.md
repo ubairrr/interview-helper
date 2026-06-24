@@ -16,6 +16,13 @@
 
 ---
 
+> [!NOTE]
+> **No live demo URL — this is a native desktop application.**
+>
+> Interview Helper is a macOS Electron app that runs on your local machine. It integrates with macOS-only system APIs (`NSWindowSharingNone`, screen capture) and requires a locally running process to function. There is no server to deploy and no browser URL to visit — download, configure your API keys, and run it directly.
+
+---
+
 > [!CAUTION]
 > **For Educational & Portfolio Demonstration Purposes Only**
 >
