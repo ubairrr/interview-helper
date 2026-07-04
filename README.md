@@ -41,13 +41,14 @@ This is not a tutorial project — it solves real, non-trivial engineering probl
 | Domain | What Was Built |
 |--------|---------------|
 | **Desktop App Engineering** | Full Electron app: main process, renderer process, secure IPC bridge via `contextBridge` |
-| **Real-Time Audio DSP** | Dual parallel `AudioWorkletNode` pipelines; Float32 → Int16 PCM conversion at 16kHz; WebSocket streaming to Deepgram Nova-2 |
+| **Real-Time Audio DSP** | Dual parallel `AudioWorkletNode` pipelines; Float32 → Int16 PCM conversion at 16kHz; WebSocket streaming to Deepgram Nova-3 |
 | **macOS Native API Integration** | `NSWindowSharingNone`, `LSUIElement`, `screen-saver` level window layering — all combined for multi-layer stealth |
 | **Multimodal AI Pipelines** | Screenshot → `sharp` downscale → base64 → vision LLM; full round-trip from keypress to rendered answer |
+| **Personalized Context Injection** | Resume (PDF/TXT) parsed via `pdf-parse`, summarized by the LLM into a dense ~180-word profile, and injected into every system prompt so answers reflect the candidate's actual background instead of a generic fresher persona |
 | **Provider-Agnostic API Design** | Adapter pattern over OpenAI SDK `baseURL`; supports 7+ providers (Gemini, OpenAI, Groq, NVIDIA NIM, Ollama, LM Studio, OpenRouter) with zero code changes |
 | **React 19 (Hooks-only)** | Complex async state across IPC events using `useState` / `useRef` / `useEffect` — no external state library needed |
 | **Performance Engineering** | 78% bundle reduction by replacing `react-markdown` + `react-syntax-highlighter` with a custom regex renderer; 60% latency cut via in-process image downscaling |
-| **State Machine Design** | Question accumulation state machine: buffers speech fragments, waits for `speech_final`, enforces minimum length before LLM dispatch |
+| **State Machine Design** | Question accumulation buffers speech fragments per-utterance; dispatches on `speech_final` (fast path) with an `UtteranceEnd` fallback for continuous background noise |
 | **Build Tooling (Vite 7)** | Sub-second HMR; vendor chunk splitting; `concurrently` + `wait-on` for parallel Vite + Electron dev startup with readiness sync |
 | **Security / IPC Hardening** | `contextBridge` allowlist — zero Node.js API surface exposed to the renderer; all cross-process calls go through typed, named channels |
 
@@ -59,6 +60,7 @@ This is not a tutorial project — it solves real, non-trivial engineering probl
 - [Architecture Overview](#architecture-overview)
 - [Engineering Highlights](#engineering-highlights)
 - [Audio Ingestion Pipeline](#audio-ingestion-pipeline)
+- [Personalized Context (Resume & JD)](#personalized-context-resume--jd)
 - [Vision Analysis Pipeline](#vision-analysis-pipeline)
 - [Stealth Mode Implementation](#stealth-mode-implementation)
 - [Tech Stack](#tech-stack)
@@ -85,6 +87,8 @@ This is not a tutorial project — it solves real, non-trivial engineering probl
 3. **Analyzes your screen on demand (Vision Assist)** — a single hotkey captures the display, downscales it 50% in-process via `sharp`, and sends it to a multimodal vision model for an algorithmic approach and working code within ~10 seconds.
 
 4. **Remains completely invisible to screen-sharing software** — uses macOS `NSWindowSharingNone`, `LSUIElement`, and screen-saver level window layering simultaneously to stay hidden from Zoom, Google Meet, Teams, WebEx, the Dock, and the Cmd+Tab switcher.
+
+5. **Personalizes answers to your actual background** — upload a resume (PDF/TXT, saved permanently) and optionally a job description (session-only, never written to disk). Both are summarized by the LLM into a dense technical profile and injected into every prompt, so answers speak from the candidate's real projects/skills instead of a generic fresher script.
 
 ---
 
@@ -140,7 +144,11 @@ The naive approach — running audio processing on the main thread via `ScriptPr
 
 ### 2. The Question Accumulation State Machine
 
-Early versions fired the LLM on every partial transcript fragment, producing incomplete, incoherent responses. The fix: a state machine in `main.js` that buffers all `system-transcript` IPC events into a `currentQuestion` string and only dispatches to the LLM when Deepgram emits `speech_final` AND the accumulated string exceeds 10 characters. This ensures the interviewer has finished their thought before the AI answers, while still being fast enough to feel real-time.
+Early versions fired the LLM on every partial transcript fragment, producing incomplete, incoherent responses. The fix: a per-utterance buffer in `main.js` that only flushes and dispatches to the LLM once the accumulated segment exceeds 10 characters. Dispatch has two triggers: `speech_final` is the primary path (driven by Deepgram's `endpointing: 500` setting, so it fires sub-second after the interviewer pauses), with `UtteranceEnd` as a fallback for the rare case where continuous background noise prevents `speech_final` from ever arriving — its 1000ms floor (`utterance_end_ms`) makes it slower but guaranteed. The flush function is idempotent, so if both triggers fire for the same utterance, the second call is a no-op.
+
+### 2b. Personalized Context Without Blowing the Context Window
+
+Raw resumes and JDs are verbose and eat tokens on every single LLM call. The fix: on upload, both documents are summarized once by the LLM itself (`RESUME_SUMMARY_PROMPT` / `JD_SUMMARY_PROMPT`) into a dense, structured profile capped at 130–180 words that preserves every technology name, project, and metric verbatim. That summary — not the raw text — gets prepended to the system prompt on every subsequent question. Resume summaries persist in `electron-store` across restarts; JD text is deliberately kept in an in-memory variable (`sessionJDText`) only, since a job description is tied to a single interview session and shouldn't leak into the next one.
 
 ### 3. Vision Latency: 25s → 10s via In-Process Downscaling
 
@@ -211,9 +219,53 @@ Standard `getUserMedia()` cannot capture system audio on macOS — it's a platfo
 
 **Implementation details:**
 
-- **Sample rate:** 16,000 Hz, mono, Int16 PCM — the exact format Deepgram's Nova-2 model expects
+- **Sample rate:** 16,000 Hz, mono, Int16 PCM — the exact format Deepgram's Nova-3 model expects
 - **Keep-alive:** 10-second interval pings on both WebSocket connections to prevent timeouts during long pauses
 - **Audio permission flow:** `requestScreenPermission()` triggers the macOS privacy dialog; `getDesktopSourceId()` fetches the screen source ID needed for `chromeMediaSource: 'desktop'`
+- **Dual dispatch trigger:** `speech_final` (fast path, ~500ms endpointing) with `UtteranceEnd` as a 1000ms-floor fallback; the flush function guards against double-dispatch if both fire
+
+---
+
+## Personalized Context (Resume & JD)
+
+```
+Settings Panel → Upload Resume / Upload JD
+       │
+       ▼
+dialog.showOpenDialog() → .pdf or .txt
+       │
+       ▼
+pdf-parse (PDF) or fs.readFileSync (TXT)
+       │
+       ▼
+LLM summarization pass
+  Resume → RESUME_SUMMARY_PROMPT (max 180 words)
+  JD     → JD_SUMMARY_PROMPT (max 130 words)
+  Preserves: tech names, project stack, dates, metrics — verbatim
+       │
+       ▼
+┌─────────────────────┐        ┌──────────────────────┐
+│  Resume summary      │        │  JD summary            │
+│  electron-store       │        │  in-memory only        │
+│  (persists restarts)  │        │  (sessionJDText,       │
+│                       │        │   cleared on quit)      │
+└──────────┬────────────┘        └───────────┬────────────┘
+           └───────────────┬──────────────────┘
+                           ▼
+              buildContext() appends to
+              BASE_SYSTEM_PROMPT on every
+              triggerLLM() call
+                           ▼
+              Answer speaks from the candidate's
+              real background, framed against the
+              JD's requirements when present
+```
+
+**Why this design:**
+- **Summarize once, reuse every call** — avoids re-sending a multi-page resume as raw text on every question, which would balloon token usage and cost.
+- **Resume persists, JD doesn't** — a resume describes the candidate and is reused across interviews; a JD describes one specific role and is explicitly session-only, never written to disk (`store.delete` is never called on it — it simply never touches the store).
+- **Graceful summarization failure** — if the summarization call errors, `main.js` falls back to injecting the raw parsed text rather than dropping the context entirely.
+- **PDF parsing has a 30s timeout guard** — corrupt or malformed PDFs can otherwise hang `pdf-parse` indefinitely.
 
 ---
 
@@ -281,11 +333,12 @@ A layered approach — each mechanism targets a different invisibility requireme
 | Desktop runtime | Electron | 40.6.1 | Only runtime that bridges Chromium renderer with Node.js for low-level macOS API access |
 | Frontend framework | React | 19.2.4 | Component model for reactive transcript/settings UI; hooks cover all state needs without a library |
 | Build tool | Vite | 7.3.1 | Sub-second HMR; vendor chunk splitting for lean bundles |
-| Audio transcription | @deepgram/sdk | 4.11.3 | WebSocket streaming; Nova-2 model; `speech_final` events for state machine dispatch |
+| Audio transcription | @deepgram/sdk | 4.11.3 | WebSocket streaming; Nova-3 model; `speech_final` + `UtteranceEnd` events for dispatch |
 | LLM / Vision client | openai | 6.25.0 | OpenAI-compatible adapter pattern; `baseURL` swap supports 7+ providers with zero code changes |
 | Audio processing | AudioWorkletProcessor | Web API | Off-main-thread audio — avoids UI jank from deprecated `ScriptProcessorNode` |
 | Image processing | sharp | via Electron | Synchronous 50% downscale before base64 upload — cuts payload from ~4MB to ~1MB |
-| Settings persistence | electron-store | 8.2.0 | File-based key-value store; survives app restarts; overrides `.env` values |
+| Document parsing | pdf-parse | 2.4.5 | Extracts resume/JD text from PDF uploads with a 30s timeout guard against corrupt files |
+| Settings persistence | electron-store | 8.2.0 | File-based key-value store; survives app restarts; overrides `.env` values; stores resume (not JD) |
 | Markdown rendering | Custom regex parser | — | Replaced react-markdown + react-syntax-highlighter; 78% smaller bundle, zero first-render latency spike |
 | Process management | concurrently + wait-on | 9.2.1 / 9.0.4 | Parallel Vite + Electron dev startup with readiness synchronization |
 
@@ -309,6 +362,9 @@ window.electron.getSettings()               // Fetch all persisted settings
 window.electron.setSetting(key, value)      // Persist a single setting
 window.electron.getDesktopSourceId()        // Get screen source for system audio
 window.electron.requestScreenPermission()  // Trigger macOS permission dialog
+window.electron.uploadDocument(type)        // Open file dialog, parse + summarize resume/JD
+window.electron.getDocuments()              // Fetch current resume/JD upload state
+window.electron.clearDocument(type)         // Remove stored resume or clear session JD
 ```
 
 ### Main → Renderer (IPC events listened in App.jsx)
@@ -326,6 +382,7 @@ dismiss-vision                 // ⌘⇧⌥D pressed
 mic-toggle          → bool     // Mic on/off state
 scroll-transcript   → 'up'|'down'
 change-font-size    → delta    // ±1 font size increment
+upload-progress     → { status, type }  // resume/JD parsing → summarizing → done|error
 ```
 
 ---
@@ -388,7 +445,7 @@ const parts = text.split(/```[\w]*\n?([\s\S]*?)```/g)
 
 ---
 
-### SettingsPanel.jsx (80 lines)
+### SettingsPanel.jsx
 
 In-app settings overlay, accessible only in normal mode via the ⚙ button.
 
@@ -401,6 +458,15 @@ In-app settings overlay, accessible only in normal mode via the ⚙ button.
 | LLM Vision Model | `llmVisionModel` | text | Optional override for vision requests (falls back to `llmModel`) |
 
 Settings saved here via `window.electron.setSetting()` → `electron-store` → persist across restarts.
+
+**Context Documents section** — two `DocumentCard` uploaders below the settings fields:
+
+| Card | Persistence | Behavior |
+|------|-------------|----------|
+| Resume | `electron-store` (survives restarts) | Upload PDF/TXT → parsed → summarized → shows filename + word count; "Clear" wipes stored text/summary |
+| Job Description | In-memory only (`sessionJDText`) | Same upload/summarize flow; explicitly session-only, cleared on app quit or manual "Clear" |
+
+Each card tracks its own `parsing` → `summarizing` → `done`/`error` status driven by `upload-progress` IPC events, so the UI reflects exactly where in the pipeline an upload currently is.
 
 ---
 
@@ -509,6 +575,21 @@ Uses the OpenAI SDK with a configurable `baseURL` — compatible with any provid
 > Floating translucent overlay with live dual-speaker transcript and an inline Vision AI result — completely invisible to screen-sharing software.
 
 ![Interview Helper Demo](assets/demo.png)
+
+---
+
+## Release Notes (Latest)
+
+### Personalized Answers via Resume & JD
+- Upload a resume (PDF/TXT) and optionally a job description from the Settings panel
+- Both are summarized by the LLM into a dense, verbatim-preserving technical profile and injected into every text and vision system prompt
+- Resume persists across restarts (`electron-store`); JD is session-only and never written to disk
+- New IPC surface: `uploadDocument`, `getDocuments`, `clearDocument`, `upload-progress` events
+
+### Transcription Reliability
+- Upgraded Deepgram model from Nova-2 to Nova-3
+- Added `interim_results` + `endpointing: 500` for faster `speech_final` dispatch, with `UtteranceEnd` as an idempotent fallback trigger
+- Session token usage now logged per-call and cumulatively for cost visibility
 
 ---
 
