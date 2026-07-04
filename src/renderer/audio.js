@@ -38,7 +38,7 @@ export async function initializeAudioPipelines() {
         }
 
         const audioContext = new AudioContext({ sampleRate: 16000 });
-        await audioContext.audioWorklet.addModule('./audio-processor.js');
+        await audioContext.audioWorklet.addModule('/audio-processor.js');
 
         // --- Mic Pipeline ---
         const micSource = audioContext.createMediaStreamSource(micStream);

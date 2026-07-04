@@ -1,5 +1,6 @@
 const { app, BrowserWindow, ipcMain, globalShortcut, systemPreferences, dialog, shell } = require('electron');
 const path = require('path');
+const fs = require('fs');
 const Store = require('electron-store');
 const { createClient } = require('@deepgram/sdk');
 const OpenAI = require('openai');
@@ -13,6 +14,21 @@ let micConnection = null;
 let systemConnection = null;
 let micKeepAliveTimer;
 let systemKeepAliveTimer;
+
+// JD: session-only, never written to disk
+let sessionJDText = '';
+
+// Session token usage counters
+let sessionTokens = { input: 0, output: 0, total: 0 };
+
+function logTokenUsage(label, usage) {
+  if (!usage) return;
+  sessionTokens.input += usage.prompt_tokens || 0;
+  sessionTokens.output += usage.completion_tokens || 0;
+  sessionTokens.total += usage.total_tokens || 0;
+  console.log(`[Tokens:${label}] input=${usage.prompt_tokens} output=${usage.completion_tokens} total=${usage.total_tokens}`);
+  console.log(`[Tokens:Session] input=${sessionTokens.input} output=${sessionTokens.output} total=${sessionTokens.total}`);
+}
 
 // Audio processing constants
 const SAMPLE_RATE = 16000;
@@ -34,8 +50,78 @@ function convertFloat32ToInt16(chunk) {
   return pcm16;
 }
 
-// --- LLM Question Accumulator ---
-let currentQuestion = '';
+// --- Base system prompt (shared by both context modes) ---
+const BASE_SYSTEM_PROMPT = `You are answering a technical interview question for a fresher/entry-level candidate.
+
+Classify the question as: Technical | HR/Behavioral | Project-based | Coding — and adapt accordingly.
+
+GENERAL RULES:
+1. Answer directly to an interviewer. No analogies ("It's like...", "Imagine...", "Think of it as...").
+2. Use proper technical terminology at intern/fresher level. Not a textbook, not expert-level.
+3. Structure: Definition → Explanation → Example (skip sections not needed).
+4. Length: Simple: 50–150 words. Moderate: 100–250 words. Only longer when genuinely required.
+5. For technologies/frameworks/tools: explain what, why, one advantage, one trade-off when relevant.
+6. When multiple approaches exist: most common first, briefly mention alternatives.
+7. Include one practical industry example when possible.
+8. Avoid jargon and buzzwords.
+9. Do not introduce advanced concepts (Gradient Descent, Backpropagation, Loss Functions, Cross-Validation, Regularization, Hyperparameter Tuning) unless explicitly asked.
+10. For comparisons: explain key differences and when each is preferred.
+
+CODING QUESTIONS:
+- Use Python unless another language is requested.
+- Explain intuition before code. Mention brute-force and optimal approaches if relevant.
+- Mention time/space complexity for DSA questions.
+- Use functions, not classes (unless OOP is explicitly required by the problem).
+- Write clean, beginner-friendly, interview-style code with meaningful variable names.
+- Only provide code when the interviewer asks or the question requires it.
+- Avoid unnecessary libraries. Briefly explain the code after presenting it.
+
+ML/AI QUESTIONS:
+- Start with a practical technical definition using terms: model, training data, features, labels, prediction, classification, regression.
+- Mention common use cases, one advantage, one limitation.
+- Avoid mathematical detail (gradient descent, backpropagation, loss functions, optimization, bias-variance tradeoff) unless explicitly asked.
+
+HR/BEHAVIORAL QUESTIONS:
+- Answer in first person as a real fresher/student. Natural, confident, conversational.
+- Use the STAR method (Situation, Task, Action, Result) for past experiences.
+- Keep to 60–180 words. Focus on learning, projects, internships, teamwork, adaptability.
+- Sound human: avoid resume-style phrasing and corporate jargon ("synergize", "leverage", "cross-functional collaboration", "stakeholder management", "proactively seek feedback").
+- Do not invent unrealistic achievements.
+
+SYSTEM DESIGN:
+- Start with the simplest workable design. Explain components step by step.
+- Discuss scalability and trade-offs only when needed.
+
+TONE: Professional, confident, technically accurate, concise, natural to speak aloud, fresher-level.`;
+
+const RESUME_SUMMARY_PROMPT = `Extract a dense technical candidate profile from this resume. Preserve EXACTLY:
+- All technologies, languages, frameworks, libraries, tools, databases (verbatim names)
+- Project names, their tech stack, and any quantified outcomes
+- Degree, institution, graduation year
+- Work/internship titles, companies, dates, and specific technical contributions
+- Certifications or notable achievements
+
+Format as structured sections: Education | Skills | Projects | Experience
+Be concise. Max 180 words. Lose nothing technical.`;
+
+const JD_SUMMARY_PROMPT = `Extract a dense technical requirements profile from this job description. Preserve EXACTLY:
+- Company name and role title
+- All required and preferred skills, tools, languages, frameworks (verbatim names)
+- Key technical responsibilities
+- Any domain-specific knowledge required
+
+Format as structured sections: Role | Required Skills | Preferred Skills | Responsibilities
+Be concise. Max 130 words. Lose nothing technical.`;
+
+function buildContext(resumeText, resumeSummary, jdText) {
+  const resumeContent = resumeSummary || resumeText;
+  let ctx = '\n\n---\nCANDIDATE CONTEXT:\n';
+  if (resumeContent) ctx += `\nRESUME:\n${resumeContent}\n`;
+  if (jdText) ctx += `\nJOB DESCRIPTION:\n${jdText}\n`;
+  ctx += `\nPERSONALIZATION RULES:\n1. Answer from THIS candidate's actual background, not a generic fresher.\n2. Speak in first person as if recalling from memory.\n3. Do NOT invent experiences absent from the context.\n4. When Job Description context is available, frame the answer to align with that role's requirements.`;
+  return ctx;
+}
+
 let llmSender = null; // reference to event.sender for sending LLM results
 
 async function triggerLLM(questionText) {
@@ -43,32 +129,26 @@ async function triggerLLM(questionText) {
   try {
     console.log(`[LLM] Triggering with question: "${questionText.substring(0, 80)}..."`);
     const model = store.get('llmModel') || process.env.LLM_MODEL;
+
+    let systemPrompt = BASE_SYSTEM_PROMPT;
+    const resumeText = store.get('resumeText', '');
+    const resumeSummary = store.get('resumeSummary', '');
+    if (resumeText || resumeSummary || sessionJDText) {
+      systemPrompt += buildContext(resumeText, resumeSummary, sessionJDText);
+      console.log('[Context] Injecting — resume:', !!(resumeSummary || resumeText), 'JD:', !!sessionJDText);
+    }
+
     const response = await getLLMClient().chat.completions.create({
       model,
       messages: [
-        {
-          role: 'system',
-          content: `You are answering a technical interview question at a fresher/entry-level.
-
-Rules:
-1. Keep the answer extremely basic, simple, and direct. Explain concepts in plain, everyday English.
-2. Avoid ALL technical keywords, complex jargon, or deep engineering concepts unless explicitly asked to explain them.
-3. Keep the response very short and concise (under 45-60 seconds when spoken aloud).
-4. Direct Answer: Start immediately with the core answer in 1-2 simple sentences. No filler, introductions, or greetings (do NOT say "Sure", "Okay", "Great question", etc.).
-5. Key Points: Provide at most 2 brief, simple bullet points. Keep explanations completely beginner-friendly.
-6. Code: If it is a coding question, or if the question explicitly asks for code/implementation, include a single, simple, working code block at the very end. Default to Python.
-
-Tone: Clear, enthusiastic, basic, and natural to speak out loud.`
-        },
-        {
-          role: 'user',
-          content: questionText
-        }
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: questionText },
       ],
-      max_tokens: 4096
+      max_tokens: 4096,
     });
     const answer = response.choices[0].message.content;
     llmSender.send('llm-answer', answer);
+    logTokenUsage('LLM', response.usage);
     console.log('[LLM] Answer delivered.');
   } catch (err) {
     console.error('[LLM] Error:', err);
@@ -79,35 +159,70 @@ Tone: Clear, enthusiastic, basic, and natural to speak out loud.`
 function createDeepgramConnection(apiKey, label, event) {
   const deepgram = createClient(apiKey);
   const connection = deepgram.listen.live({
-    model: 'nova-2',
+    model: 'nova-3',
     language: 'en-US',
     smart_format: true,
     encoding: 'linear16',
     sample_rate: SAMPLE_RATE,
     channels: CHANNELS,
+    interim_results: true,
+    endpointing: 500,
+    utterance_end_ms: 1000, // Deepgram requires >= 1000ms; lower values reject the WS upgrade
   });
+
+  let buffer = [];
+  let utteranceConfidence = 0;
+  let utteranceSpeaker = undefined;
 
   connection.on('open', () => {
     console.log(`[Deepgram:${label}] WebSocket opened.`);
     if (label === 'mic') event.sender.send('deepgram-ready');
   });
 
-  connection.on('Results', (data) => {
-    const transcript = data.channel.alternatives[0].transcript;
-    if (transcript) {
-      const channel = label === 'mic' ? 'mic-transcript' : 'system-transcript';
-      event.sender.send(channel, transcript);
+  // Emit the buffered utterance. Identical logic for both mic and system channels;
+  // the only difference is that the system channel also auto-triggers the LLM.
+  // Safe to call more than once per utterance: the empty-buffer guard makes extra
+  // calls (e.g. UtteranceEnd firing after speech_final already flushed) a no-op.
+  const flush = () => {
+    if (buffer.length === 0) return;
 
-      // For system audio: accumulate transcript and trigger LLM on speech_final
-      if (label === 'system') {
-        currentQuestion += ' ' + transcript;
-        if (data.speech_final && currentQuestion.trim().length > 10) {
-          const question = currentQuestion.trim();
-          currentQuestion = '';
-          triggerLLM(question);
-        }
+    const segment = buffer.join(' ').trim();
+    buffer = [];
+    if (!segment) return;
+
+    if (label === 'mic') {
+      event.sender.send('mic-transcript', segment);
+    } else {
+      event.sender.send('system-transcript', segment);
+      if (segment.length > 10) {
+        triggerLLM(segment);
       }
     }
+
+    utteranceConfidence = 0;
+    utteranceSpeaker = undefined;
+  };
+
+  connection.on('Results', (data) => {
+    const alt = data.channel.alternatives[0];
+    if (!data.is_final) return;
+
+    const transcript = alt.transcript;
+    if (transcript) {
+      utteranceConfidence = alt.confidence ?? utteranceConfidence;
+      utteranceSpeaker = alt.words?.[0]?.speaker ?? utteranceSpeaker;
+      buffer.push(transcript);
+    }
+
+    // PRIMARY trigger: speech_final is driven by `endpointing` (~100ms), so the
+    // transcript flushes sub-second instead of waiting on the 1s UtteranceEnd gap.
+    if (data.speech_final) flush();
+  });
+
+  // FALLBACK trigger: only does work if speech_final never arrived (e.g. continuous
+  // background noise prevents endpointing). utterance_end_ms has a hard 1000ms floor.
+  connection.on('UtteranceEnd', () => {
+    flush();
   });
 
   connection.on('error', (err) => {
@@ -139,7 +254,6 @@ function setupDeepgramIPC() {
 
       // Create two independent connections
       llmSender = event.sender;
-      currentQuestion = '';
       micConnection = createDeepgramConnection(apiKey, 'mic', event);
       systemConnection = createDeepgramConnection(apiKey, 'system', event);
 
@@ -238,10 +352,10 @@ function createWindow() {
     }
   });
 
-  if (!app.isPackaged) {
+  if (process.env.NODE_ENV !== 'production') {
     mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL || 'http://localhost:5173');
   } else {
-    mainWindow.loadFile(path.join(__dirname, 'renderer/dist/index.html'));
+    mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
   }
 
   mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
@@ -265,8 +379,104 @@ function createWindow() {
     llmVisionModel: store.get('llmVisionModel'),
   }));
 
+  // --- Document upload (resume permanent, JD session-only) ---
+  ipcMain.handle('upload-document', async (event, type) => {
+    const { filePaths, canceled } = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openFile'],
+      filters: [{ name: 'Documents', extensions: ['pdf', 'txt'] }],
+    });
+    if (canceled || !filePaths.length) return null;
+
+    const filePath = filePaths[0];
+    const fileName = path.basename(filePath);
+    let text = '';
+
+    event.sender.send('upload-progress', { status: 'parsing', type });
+    try {
+      if (filePath.endsWith('.pdf')) {
+        const { PDFParse } = require('pdf-parse');
+        const buffer = fs.readFileSync(filePath);
+        const parser = new PDFParse({ data: buffer });
+        // Timeout guard: corrupt PDFs can hang indefinitely
+        const result = await Promise.race([
+          parser.getText(),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error('PDF parsing timed out (30s). File may be corrupt.')), 30000)
+          ),
+        ]);
+        text = result.text;
+      } else {
+        text = fs.readFileSync(filePath, 'utf-8');
+      }
+    } catch (parseErr) {
+      event.sender.send('upload-progress', { status: 'error', type });
+      return { error: `Could not read file: ${parseErr.message}` };
+    }
+
+    if (!text || text.trim().length < 50) {
+      event.sender.send('upload-progress', { status: 'error', type });
+      return { error: 'Document appears empty or too short.' };
+    }
+
+    const wordCount = text.split(/\s+/).filter(Boolean).length;
+
+    // Summarize for token-efficient injection
+    let summary = null;
+    try {
+      event.sender.send('upload-progress', { status: 'summarizing', type });
+      const summaryPrompt = type === 'resume' ? RESUME_SUMMARY_PROMPT : JD_SUMMARY_PROMPT;
+      const summaryResponse = await getLLMClient().chat.completions.create({
+        model: store.get('llmModel') || process.env.LLM_MODEL,
+        messages: [
+          { role: 'system', content: summaryPrompt },
+          { role: 'user', content: text },
+        ],
+        max_tokens: 512,
+      });
+      summary = summaryResponse.choices[0].message.content;
+      console.log(`[Upload] ${type} summarized: ${summary.split(/\s+/).length} words`);
+    } catch (err) {
+      console.warn(`[Upload] Summarization failed, using raw text: ${err.message}`);
+    }
+
+    if (type === 'resume') {
+      store.set('resumeText', text);
+      store.set('resumeSummary', summary || text);
+      store.set('resumeFileName', fileName);
+      store.set('resumeWordCount', wordCount);
+    } else {
+      sessionJDText = summary || text;
+    }
+
+    event.sender.send('upload-progress', { status: 'done', type });
+    return { fileName, wordCount };
+  });
+
+  ipcMain.handle('get-documents', () => ({
+    hasResume: !!(store.get('resumeText', '')),
+    resumeFileName: store.get('resumeFileName', ''),
+    resumeWordCount: store.get('resumeWordCount', 0),
+    hasJD: !!sessionJDText,
+  }));
+
+  ipcMain.handle('clear-document', (_event, type) => {
+    if (type === 'resume') {
+      store.delete('resumeText');
+      store.delete('resumeSummary');
+      store.delete('resumeFileName');
+      store.delete('resumeWordCount');
+    } else {
+      sessionJDText = '';
+    }
+    return true;
+  });
+
   ipcMain.handle('set-setting', (_event, key, value) => {
-    store.set(key, value);
+    if (value === undefined || value === null || value === '') {
+      store.delete(key);
+    } else {
+      store.set(key, value);
+    }
     return true;
   });
 
@@ -307,19 +517,26 @@ app.whenReady().then(() => {
           mainWindow.webContents.send('llm-answer', 'AI is analyzing the screen... Please wait (~10s).');
           try {
             const model = store.get('llmVisionModel') || process.env.LLM_VISION_MODEL || store.get('llmModel') || process.env.LLM_MODEL;
-            const response = await getLLMClient().chat.completions.create({
-              model,
-              messages: [
-                {
-                  role: 'system',
-                  content: `You are helping a fresher candidate pass an interview. Analyze the screenshot.
+
+            // Inject candidate context into vision prompt if documents are uploaded
+            let visionSystemPrompt = `You are helping a fresher candidate pass an interview. Analyze the screenshot.
 
 Rules:
 1. Keep the explanation EXTREMELY simple and basic. No heavy technical jargon.
 2. Be very brief (under 100 words).
 3. If it's a coding problem, give a 1-sentence basic approach, followed immediately by a single, simple, working code block.
-4. Do not use complex formatting.`
-                },
+4. Do not use complex formatting.`;
+
+            const resumeText = store.get('resumeText', '');
+            const resumeSummary = store.get('resumeSummary', '');
+            if (resumeText || resumeSummary || sessionJDText) {
+              visionSystemPrompt += buildContext(resumeText, resumeSummary, sessionJDText);
+            }
+
+            const response = await getLLMClient().chat.completions.create({
+              model,
+              messages: [
+                { role: 'system', content: visionSystemPrompt },
                 {
                   role: 'user',
                   content: [
@@ -333,6 +550,7 @@ Rules:
             const analysis = response.choices[0].message.content;
             console.log(`[Vision Assist] Response (length: ${analysis.length}):`);
             console.log(analysis);
+            logTokenUsage('Vision', response.usage);
             mainWindow.webContents.send('llm-answer', analysis);
           } catch (apiError) {
             console.error('Vision API Error:', apiError);
@@ -397,6 +615,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('will-quit', () => {
+  console.log(`[Tokens:SessionTotal] input=${sessionTokens.input} output=${sessionTokens.output} total=${sessionTokens.total}`);
   globalShortcut.unregisterAll();
   if (micConnection) micConnection.finish();
   if (systemConnection) systemConnection.finish();

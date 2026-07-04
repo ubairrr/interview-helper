@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('electron', {
             'dismiss-vision',
             'scroll-transcript',
             'change-font-size',
+            'upload-progress',
         ];
         if (allowed.includes(channel)) {
             ipcRenderer.on(channel, (_event, ...args) => callback(...args));
@@ -51,4 +52,9 @@ contextBridge.exposeInMainWorld('electron', {
 
     // Request screen recording permission (macOS)
     requestScreenPermission: () => ipcRenderer.send('request-screen-permission'),
+
+    // Document upload (resume permanent, JD session-only)
+    uploadDocument: (type) => ipcRenderer.invoke('upload-document', type),
+    getDocuments: () => ipcRenderer.invoke('get-documents'),
+    clearDocument: (type) => ipcRenderer.invoke('clear-document', type),
 });
